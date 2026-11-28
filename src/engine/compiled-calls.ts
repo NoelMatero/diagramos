@@ -910,16 +910,6 @@ function isCfgMacro(node: Node): boolean {
   return written === "cfg" || /^(?:::)?(?:std|core)::cfg$/.test(written);
 }
 
-/** Whether `cfg!(..)` is written anywhere under `node`. */
-function holdsCfgMacro(node: Node): boolean {
-  if (isCfgMacro(node)) return true;
-  for (let index = 0; index < node.childCount; index += 1) {
-    const child = node.child(index);
-    if (child && holdsCfgMacro(child)) return true;
-  }
-  return false;
-}
-
 /**
  * The regions `#[cfg(..)]` attributes switch inside one function, or
  * `undefined` when `cfg` reaches it some other way -- `cfg!()`, `cfg_attr`,
@@ -951,23 +941,6 @@ function cfgRegions(fn: Node): Node[] | undefined {
         regions.push(region);
         cut.push([child.startIndex, child.startIndex + child.text.length], [region.startIndex, region.startIndex + region.text.length]);
         continue;
-      }
-      /*
-       * `if cfg!(..) .. { .. } else { .. }` (batch 8). `cfg!` is a constant,
-       * `true` or `false`, and both branches are compiled -- but rustc drops
-       * the branch the constant rules out from the body it prints (clap's
-       * `_build_self` has `if !cfg!(feature = "help") && ..`). So the whole
-       * `if` is a region, like a `#[cfg]` statement: its calls may be missing
-       * from the list, and the rest of the body is read as usual. `cfg!`
-       * anywhere else -- a `let`, an argument -- still switches the routine off.
-       */
-      if (child.type === "if_expression") {
-        const condition = child.childForFieldName("condition");
-        if (condition && holdsCfgMacro(condition)) {
-          regions.push(child);
-          cut.push([child.startIndex, child.startIndex + child.text.length]);
-          continue;
-        }
       }
       visit(child);
     }
@@ -1185,20 +1158,8 @@ export function compiledRefutes(
     const bare = through.replace(/^&(?:mut )?/, "").replace(/^'\w+ /, "");
     return /^(?:dyn|impl) /.test(bare) || bare.startsWith("<") || generics.has(bare.match(/^[A-Za-z_]\w*/)?.[0] ?? "");
   };
-  /*
-   * Only by a name the head has (batch 8). In Rust a call through a trait
-   * runs a method of the name it calls -- `x.walk()` and `<T as Walks>::walk`
-   * run a `walk`, inherent or a trait's, never a function of another name
-   * (a function kept in a value is called through `Fn`, which is `opaque`
-   * above). It is #351's rule for an interface, and `rustNamesWhatRuns`'s,
-   * applied to rustc's list: fd's `CommandSet::new` iterates a type parameter
-   * and was never a doubt about `job`. What the implementation then calls is
-   * one level further, and a library's code running the head on the body's
-   * behalf is `called-implicitly`'s, below.
-   */
   for (const body of bodies) {
-    if (body.calls.some((call) => call.kind === "named" && call.through !== undefined && dispatched(call.through)
-      && names.has(call.name))) {
+    if (body.calls.some((call) => call.kind === "named" && call.through !== undefined && dispatched(call.through))) {
       return { why: "abstract-receiver" };
     }
   }
