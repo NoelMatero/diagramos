@@ -69,8 +69,8 @@
  */
 import { holdersIn } from "./overrides";
 import {
-  bindingsIn, callsBetween, callSitesIn, compiledBodiesFor, EXTERNAL_RECEIVER, JSX_TAG, placeName,
-  type Bindings, type CallSide, type CallsNotClosed,
+  bindingsIn, callsBetween, callSitesIn, classKeptAnywhere, compiledBodiesFor, EXTERNAL_RECEIVER, JSX_TAG, placeName,
+  typeTailUnwritten, type Bindings, type CallSide, type CallsNotClosed,
 } from "./calls";
 import { declarationName, escapeName, NAME_END } from "./declared";
 import { providedByHost, providedByLanguage } from "./builtins";
@@ -1464,6 +1464,14 @@ export interface ConstructsNames {
    * run by (#432). Absent, `side`'s are used.
    */
   calls?: CallSide;
+  /**
+   * What `@builds` read by name needs of the whole repository (batch 8,
+   * `madeOnlyByName`): a side that can say where the product keeps a class
+   * as a value (`storedFindings`), and every class deriving from a class, at
+   * any depth (`undefined` when that list cannot be whole). Absent, the rule
+   * is not asked.
+   */
+  byName?: { kept: CallSide; derived: (name: string) => string[] | undefined; reads: (file: string) => boolean };
 }
 
 /**
@@ -1666,15 +1674,259 @@ function pythonAbsence(
     const { name, line, wrote } = verdict.evidence;
     return { verdict: "backwards", evidence: { name, line, wrote } };
   }
-  if (verdict.verdict === "absent" && verdict.notClosed) return { verdict: "absent", notClosed: verdict.notClosed };
-  if (verdict.verdict !== "refuted") return undefined;
-  if (callsAComputedCallee(routines)) return undefined;
-  if (aCallMayCreateTheHead(names, routine, new Set(targets))) return undefined;
+  /*
+   * The call reading could not close, or closed with a doubt about what one
+   * call may be. Neither matters when no call of the body can be the class
+   * at all, which the language decides by name (batch 8, `madeOnlyByName`).
+   */
+  const byName = (): ConstructsVerdict | undefined => (madeOnlyByName(source, routine, routines, targets, reverse.source, names)
+    ? { verdict: "refuted", evidence: { routine, line: lineOf(source, routines[0]!.startIndex), made: [] } }
+    : undefined);
+  if (verdict.verdict === "absent" && verdict.notClosed) return byName() ?? { verdict: "absent", notClosed: verdict.notClosed };
+  if (verdict.verdict !== "refuted") return byName();
+  if (callsAComputedCallee(routines)) return byName();
+  if (aCallMayCreateTheHead(names, routine, new Set(targets))) return byName();
   return { verdict: "refuted", evidence: {
     routine,
     line: lineOf(source, routines[0]!.startIndex),
     made: [],
   } };
+}
+
+/**
+ * Whether a Python routine makes none of the head's classes, read by name
+ * (batch 8).
+ *
+ * The language's rule: a call makes an X only when what it calls is the
+ * class X, or a class deriving from it. Code reaches a class in three ways,
+ * and only three:
+ *
+ *   - by a name bound to it: `X(..)`, `mod.X(..)`, `Y(..)` after `import X
+ *     as Y`, or the name of a subclass;
+ *   - through a value the class was put into: `self.factory = X`, `{"x": X}`,
+ *     `register(X)`, `return X` -- the places `stored.ts` finds and
+ *     `classKept` judges;
+ *   - as the class of something it already holds: `type(o)(..)`,
+ *     `o.__class__(..)`, a classmethod's `cls(..)` -- or a module's names
+ *     looked up by a string, `getattr(mod, kind)()`, `globals()[kind]()`.
+ *
+ * So where the head and every class deriving from it are kept nowhere in
+ * the product, the body writes none of their names (the caller asked that of
+ * the head already; this asks it of the subclasses), and it reaches no class
+ * the third way, no call it makes is a construction of the head -- whatever
+ * the call reading could not place, and whichever routine an unplaced call
+ * turns out to run. Getting one back from another routine is that routine's
+ * making, not this one's, as everywhere else in this word.
+ *
+ * A class at the tail must be the whole of what it runs: a base of this
+ * repository, a metaclass or a member set from outside is code it does not
+ * write (`typeTailUnwritten`). A decorator is read too: one from a library
+ * cannot name a class of this repository, and one written here may not name
+ * the head's classes in its file. Every doubt answers no: a parse that
+ * recovered, a subclass list that is not whole, a tail that is itself one of
+ * the head's classes.
+ */
+function madeOnlyByName(
+  source: string,
+  routine: string,
+  routines: Node[],
+  targets: string[],
+  headSource: string,
+  names: ConstructsNames,
+): boolean {
+  const byName = names.byName;
+  if (!byName || routines.length === 0) return false;
+  if (routines.some((one) => incomplete(one))) return false;
+  const classes = new Set(targets);
+  for (const target of targets) {
+    const derived = byName.derived(target);
+    if (derived === undefined) return false;
+    for (const one of derived) classes.add(one);
+  }
+  // A tail that is one of the head's classes may make itself (`copy`, `type(self)` in a library).
+  if (classes.has(routine) || classes.has(routine.split(".").pop()!)) return false;
+  // "Kept nowhere" needs the walk to have read the files the question is about.
+  if (!byName.reads(names.side.file) || !byName.reads(names.target)) return false;
+  const head = { ...names.side, file: names.target, source: headSource };
+  for (const one of classes) if (classKeptAnywhere(byName.kept, head, one)) return false;
+  const subclasses = new Set([...classes].filter((one) => !targets.includes(one)));
+  if (subclasses.size > 0 && namesTheHead(routines, source, "python", subclasses)) return false;
+  if (reachesAClassUnnamed(routines, source)) return false;
+  if (aCallNamesAMakerBesideTheHead(routines, headSource, classes)) return false;
+  if (aPlacedCallMayCreateTheHead(names, routines, source, classes)) return false;
+  if (declaresClass(source, routine)) {
+    const unwritten = typeTailUnwritten(source, "python", routine);
+    if (unwritten === undefined || unwritten === "tail-inherits" || unwritten === "tail-elsewhere") return false;
+    if (unwritten === "tail-decorated" && !decoratorsNameNone(source, routine, classes, names.side)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a call in these routines is by the name of a routine in the head's
+ * own file that may make one (#362's rule, kept): a method of the class that
+ * names it, copies `type(self)`, is a classmethod or a dunder, or carries a
+ * decorator; a function of that name that does any of those. A call on a
+ * value nobody typed may be that method, and running it makes one.
+ */
+function aCallNamesAMakerBesideTheHead(routines: Node[], headSource: string, classes: Set<string>): boolean {
+  const called = new Set<string>();
+  for (const routine of routines) {
+    each(routine, (node) => {
+      const callee = node.type === "call" ? node.childForFieldName("function") : null;
+      if (!callee) return;
+      const name = callee.type === "attribute" ? callee.childForFieldName("attribute") : callee.type === "identifier" ? callee : null;
+      if (name) called.add(name.text);
+    });
+  }
+  if (called.size === 0) return false;
+  const tree = parseSource(headSource, "python");
+  if (!tree) return true;
+  const decorators = decoratorsByDefinition(tree.rootNode);
+  let may = false;
+  each(tree.rootNode, (node) => {
+    if (may || node.type !== "function_definition") return;
+    const name = node.childForFieldName("name")?.text ?? "";
+    if (!called.has(name)) return;
+    // A decorator the language gives to bind a routine (`@staticmethod`, `@property`, `@overload`) hands back no other.
+    const binding = (decorators.get(node.id) ?? []).every((one) => /^@\s*(staticmethod|property|overload|typing\.overload|abstractmethod|abc\.abstractmethod|override|typing\.override)\s*$/.test(one.text));
+    if (/^__\w+__$/.test(name) || !binding
+      || namesTheHead([node], headSource, "python", classes)
+      || reachesAClassUnnamed([node], headSource, false)) may = true;
+  });
+  return may;
+}
+
+/** Names a module's own names are looked up through by a string, or a module is loaded by one. */
+const BY_A_STRING = /\b(globals|locals|vars|eval|exec|import_module|__import__|modules)\b/;
+/** The parameter names Python code gives a class handed to it by the language: a classmethod's, a metaclass's. */
+const CLASS_PARAMETERS = new Set(["cls", "klass", "mcs", "mcls", "metacls"]);
+
+/**
+ * Whether any call in these routines reaches a class without naming it
+ * (`madeOnlyByName`'s third way): its callee calls `type`, reads a dunder
+ * (`__class__`, `__new__`), uses a class parameter (`cls`, or the first
+ * parameter of a classmethod or a `__new__`), or the body reaches names by a
+ * string anywhere (`globals()`, `vars()`, `import_module`, `sys.modules`).
+ * `getattr` on anything but `self` is the last of those: on a module it is a
+ * lookup of the module's names; on `self` it reads the instance's attributes,
+ * which hold a class only where one was kept.
+ */
+function reachesAClassUnnamed(routines: Node[], source: string, handedInCounts = true): boolean {
+  const tree = parseSource(source, "python");
+  if (!tree) return true;
+  const decorators = decoratorsByDefinition(tree.rootNode);
+  const classParameters = new Set(CLASS_PARAMETERS);
+  for (const routine of routines) {
+    each(routine, (node) => {
+      if (node.type !== "function_definition") return;
+      const classmethod = (decorators.get(node.id) ?? []).some((one) => /\bclassmethod\b/.test(one.text));
+      const name = node.childForFieldName("name")?.text ?? "";
+      if (!classmethod && !/^__(new|init_subclass|class_getitem|prepare|call)__$/.test(name)) return;
+      const first = namedKidsOf(node.childForFieldName("parameters")).find((one) => !/comment/.test(one.type));
+      const spelt = first?.type === "identifier" ? first.text : first?.childForFieldName("name")?.text;
+      if (spelt) classParameters.add(spelt);
+    });
+  }
+  const bindings = bindingsIn(source, "python");
+  if (!bindings) return true;
+  /*
+   * A bare name is a class only where it is bound to one: an import, a
+   * `class` or `def` of the file, a builtin. Anything else -- a parameter, a
+   * local, a module-level name set to a value -- may hold a class handed in
+   * from anywhere, the repository's users included (`def build(factory):
+   * return factory()`).
+   */
+  const plainlyBound = (name: string): boolean => bindings.imported.has(name)
+    || (!bindings.ambiguous.has(name) && (declaresRoutine(source, name) || declaresClass(source, name)))
+    || (!bindings.local.has(name) && providedByLanguage(name, "python"));
+  const parameters = new Set<string>();
+  for (const routine of routines) {
+    each(routine, (node) => {
+      if (node.type !== "parameters" && node.type !== "lambda_parameters") return;
+      each(node, (inner) => { if (inner.type === "identifier") parameters.add(inner.text); });
+    });
+  }
+  let reaches = false;
+  for (const routine of routines) {
+    if (BY_A_STRING.test(routine.text)) return true;
+    each(routine, (node) => {
+      if (reaches) return;
+      const callee = node.type === "call" ? node.childForFieldName("function") : null;
+      if (!callee) return;
+      if (handedInCounts && callee.type === "identifier" && (parameters.has(callee.text) || !plainlyBound(callee.text))) { reaches = true; return; }
+      each(callee, (inner) => {
+        if (reaches) return;
+        if (inner.type === "identifier" && classParameters.has(inner.text)) reaches = true;
+        if (inner.type === "attribute" && /^__\w+__$/.test(inner.childForFieldName("attribute")?.text ?? "")) reaches = true;
+        if (inner.type === "call") {
+          const called = inner.childForFieldName("function");
+          if (called?.type === "identifier" && called.text === "type") reaches = true;
+          if (called?.type === "identifier" && called.text === "getattr") {
+            const object = namedKidsOf(inner.childForFieldName("arguments")).find((one) => !/comment/.test(one.type));
+            if (!object || !/^self(\.\w+)*$/.test(object.text)) reaches = true;
+          }
+        }
+      });
+    });
+    if (reaches) return true;
+  }
+  return false;
+}
+
+/** The decorators written on each decorated definition of this tree, by the definition's id. */
+function decoratorsByDefinition(root: Node): Map<number, Node[]> {
+  const found = new Map<number, Node[]>();
+  each(root, (node) => {
+    if (node.type !== "decorated_definition") return;
+    const definition = node.childForFieldName("definition");
+    if (!definition) return;
+    found.set(definition.id, namedKidsOf(node).filter((one) => one.type === "decorator"));
+  });
+  return found;
+}
+
+function namedKidsOf(node: Node | null | undefined): Node[] {
+  const kids: Node[] = [];
+  if (!node) return kids;
+  for (let at = 0; at < node.childCount; at += 1) {
+    const child = node.child(at);
+    if (child?.isNamed) kids.push(child);
+  }
+  return kids;
+}
+
+/**
+ * Whether every decorator on the class `name` names none of `classes` where
+ * its code is: a library's cannot (its code is the library's, and names no
+ * class of this repository), a builtin's neither; one written in this
+ * repository may not write any of their names in its file. A decorator
+ * declared in the tail's own file, or one nobody can place, is a doubt.
+ */
+function decoratorsNameNone(source: string, name: string, classes: Set<string>, side: CallSide): boolean {
+  const tree = parseSource(source, "python");
+  const bindings = bindingsIn(source, "python");
+  if (!tree || !bindings) return false;
+  const declarations: Node[] = [];
+  each(tree.rootNode, (node) => {
+    if (node.type === "class_definition" && node.childForFieldName("name")?.text === name) declarations.push(node);
+  });
+  if (declarations.length !== 1) return false;
+  const decorators = decoratorsByDefinition(tree.rootNode).get(declarations[0]!.id) ?? [];
+  return decorators.every((decorator) => {
+    let written: Node | undefined = namedKidsOf(decorator)[0];
+    if (written?.type === "call") written = written.childForFieldName("function") ?? undefined;
+    if (!written || !/^[A-Za-z_][\w.]*$/.test(written.text)) return false;
+    const root = written.text.split(".")[0]!;
+    const imported = bindings.imported.get(root);
+    if (!imported && !bindings.local.has(root)) return providedByLanguage(root, "python");
+    if (imported && side.imports.some((one) => one.specifier === imported.specifier && one.library)) return true;
+    const placed = placeName(root, side, bindings);
+    if ("why" in placed) return false;
+    const far = placed.file === side.file ? { source } : side.open?.(placed.file);
+    if (!far) return false;
+    return [...classes].every((one) => !wholeWord(one).test(far.source));
+  });
 }
 
 /**
@@ -1739,11 +1991,27 @@ function callsAComputedCallee(routines: Node[]): boolean {
  *   - a call placed without the far name read, which is not knowing.
  */
 function aCallMayCreateTheHead(names: ConstructsNames, routine: string, wanted: Set<string>): boolean {
-  const { side } = names;
-  const reading = callSitesIn(side, routine);
+  const reading = callSitesIn(names.side, routine);
   if (!reading.read) return true;
-  for (const body of reading.bodies) {
-    if (body.routine !== routine) continue;
+  return sitesMayCreateTheHead(names, reading.bodies.filter((body) => body.routine === routine), wanted);
+}
+
+/**
+ * `aCallMayCreateTheHead` for every routine written inside these nodes -- a
+ * class tail's methods as well as a function's own body (batch 8).
+ */
+function aPlacedCallMayCreateTheHead(names: ConstructsNames, routines: Node[], source: string, wanted: Set<string>): boolean {
+  const spans = routines.map((one) => [lineOf(source, one.startIndex), lineOf(source, one.endIndex)] as const);
+  const reading = callSitesIn(names.side, (_, line) => spans.some(([start, end]) => line >= start && line <= end));
+  if (!reading.read) return true;
+  return sitesMayCreateTheHead(names, reading.bodies, wanted);
+}
+
+function sitesMayCreateTheHead(
+  names: ConstructsNames, bodies: Extract<ReturnType<typeof callSitesIn>, { read: true }>["bodies"], wanted: Set<string>,
+): boolean {
+  const { side } = names;
+  for (const body of bodies) {
     for (const site of body.sites) {
       if (site.file === undefined || site.file === EXTERNAL_RECEIVER) continue;
       if (site.declaredAs === undefined) return true;

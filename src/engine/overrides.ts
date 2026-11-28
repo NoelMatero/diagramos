@@ -36,6 +36,13 @@ export interface Overrides {
    * declares `member` itself. `true` whenever that cannot be ruled out.
    */
   below(holder: string, member: string): boolean;
+  /**
+   * The name of every class deriving from the one named `holder`, at any
+   * depth (batch 8: `@builds` read by name). `undefined` whenever the list
+   * cannot be whole: a deriving class with no plain name, a walk past its
+   * cap, or a walk that gave up.
+   */
+  derivedNames(holder: string): string[] | undefined;
 }
 
 export interface OverrideSource {
@@ -101,6 +108,23 @@ export function overridesIn(sources: () => readonly OverrideSource[] | undefined
       }
       answers.set(key, answer);
       return answer;
+    },
+    derivedNames(holder) {
+      if (files === null) files = sources();
+      if (files === undefined) return undefined;
+      const seen = new Set([holder]);
+      const queue = [holder];
+      while (queue.length > 0) {
+        for (const one of derived(queue.shift()!)) {
+          if (!one.name) return undefined;
+          if (seen.has(one.name)) continue;
+          if (seen.size >= DEPTH_CAP) return undefined;
+          seen.add(one.name);
+          queue.push(one.name);
+        }
+      }
+      seen.delete(holder);
+      return [...seen];
     },
   };
 }

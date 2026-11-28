@@ -114,6 +114,11 @@ export interface Stored {
    * Python, Rust for Rust. Absent, every file is.
    */
   findings(name: string, member: boolean, language?: Language): StoredFinding[];
+  /**
+   * Whether the walk read this repo-relative file (batch 8): a question that
+   * rests on "nowhere else" must know the walk got there at all.
+   */
+  reads?(file: string): boolean;
 }
 
 /** A function written with no name of its own: what runs is whatever it was stored as. */
@@ -174,7 +179,11 @@ export function storedIn(sources: () => readonly StoredSource[] | undefined): St
     known.set(key, found);
     return found;
   };
-  return { findings };
+  const reads = (file: string): boolean => {
+    if (files === null) files = sources();
+    return Boolean(files?.some((one) => one.file === file));
+  };
+  return { findings, reads };
 }
 
 /**

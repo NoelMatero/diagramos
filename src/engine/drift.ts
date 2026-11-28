@@ -6063,7 +6063,23 @@ export function checkDrift(
           // `@calls`' borrowed reading asks the stored index too, as `@calls`' own tail does: a class may be kept under another name.
           const tail = callSide(fromAnchor, over, importCache.configs, options?.closedBodyReferee, true, overrides, forCalls ? stored : undefined);
           const head = callSide(toAnchor, over, importCache.configs, options?.closedBodyReferee);
-          if (tail) names = { side: tail, target: toAnchor, ancestors, ...(head ? { head } : {}) };
+          /*
+           * `@builds` read by name (batch 8): where the product keeps a class
+           * as a value, and which classes derive from one -- the product's
+           * own findings, as `callSide` filters them, unless the tail is a test.
+           */
+          const byName = tail ? {
+            kept: {
+              ...tail,
+              storedFindings: (name: string, member: boolean, language?: Language) => {
+                const found = stored.findings(name, member, language);
+                return isTestFile(fromAnchor) ? found : inProduct(found);
+              },
+            },
+            derived: (name: string) => overrides.derivedNames(name),
+            reads: (file: string) => stored.reads?.(file) === true,
+          } : undefined;
+          if (tail) names = { side: tail, target: toAnchor, ancestors, ...(head ? { head } : {}), ...(byName ? { byName } : {}) };
         } else if (language === "python" || language === "ts" || language === "tsx") {
           const tail = callSide(fromAnchor, over, importCache.configs);
           if (tail) names = { side: tail, target: toAnchor, ancestors };

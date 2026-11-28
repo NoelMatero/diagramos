@@ -3828,11 +3828,13 @@ export function typeTailRoutineCount(source: string, language: Language, name: s
  * base in a class header, `isinstance(x, C)`, `x instanceof C`, `except C`,
  * `C.member`, `C::path`, a subscript's index. `undefined` when nowhere.
  */
-function classKept(from: CallSide, to: CallSide, type: string): string | undefined {
+function classKept(from: CallSide, to: CallSide, type: string, readByName = false): string | undefined {
   const findings = from.storedFindings?.(type, false, to.language);
   if (!findings) return "no-index";
   const judged = new Map<string, boolean>();
   for (const one of findings) {
+    if (readByName && one.how === "renamed" && reexportsUnderItsName(from, to, one, type)) continue;
+    if (readByName && one.how === "decorated" && decoratedOnlyByGenerators(from, to, one, type)) continue;
     if (one.how !== "value" && one.how !== "by-name") return `${one.how}@${one.file}:${one.line}`;
     const key = `${one.file}:${one.line}`;
     let harmless = judged.get(key);
@@ -3844,6 +3846,55 @@ function classKept(from: CallSide, to: CallSide, type: string): string | undefin
     if (!harmless) return `${one.how}@${key}`;
   }
   return undefined;
+}
+
+/**
+ * Whether the product keeps the class itself somewhere as a value
+ * (`classKept`), for `@builds` read by name (batch 8, `constructs.ts`).
+ * `from` must carry `storedFindings`; without them the answer is yes.
+ */
+export function classKeptAnywhere(from: CallSide, to: CallSide, type: string): boolean {
+  return classKept(from, to, type, true) !== undefined;
+}
+
+/**
+ * Whether a `renamed` finding is the name passed on under itself, `from .a
+ * import Widget as Widget` -- the spelling a package writes to re-export a
+ * name, which gives it no other name.
+ */
+function reexportsUnderItsName(from: CallSide, to: CallSide, one: { file: string; line: number }, type: string): boolean {
+  const side = one.file === from.file ? from : one.file === to.file ? to : from.open?.(one.file);
+  const text = side?.source.split("\n")[one.line - 1] ?? "";
+  const word = escapeName(type);
+  const renamed = new RegExp(`(?<![\\w$])${word}\\s+as\\s+(?!${word}(?![\\w$]))`);
+  return new RegExp(`(?<![\\w$])${word}\\s+as\\s+${word}(?![\\w$])`).test(text) && !renamed.test(text);
+}
+
+/**
+ * Whether a `decorated` finding is the class handed only to decorators that
+ * write its methods from its fields (`CODE_FROM_FIELDS`: `@dataclass`,
+ * `@attrs.define`, `typing.final`): each hands back the class it was given
+ * and keeps it nowhere.
+ */
+function decoratedOnlyByGenerators(from: CallSide, to: CallSide, one: { file: string; line: number }, type: string): boolean {
+  const side = one.file === from.file ? from : one.file === to.file ? to : from.open?.(one.file);
+  if (!side || side.language !== "python") return false;
+  const tree = parseSource(side.source, side.language);
+  const bindings = bindingsIn(side.source, side.language);
+  if (!tree || !bindings) return false;
+  let found: Node | undefined;
+  let other = false;
+  each(tree.rootNode, (node) => {
+    if (node.type !== "class_definition" || node.childForFieldName("name")?.text !== type) return;
+    if (found) other = true;
+    found = node;
+  });
+  if (!found || other) return false;
+  // The finding is this class's own decorator line, not the class used as a decorator somewhere else.
+  const declaredAt = lineOf(side.source, found.startIndex);
+  const written = (side.source.split("\n")[one.line - 1] ?? "").trim();
+  if (one.line > declaredAt || declaredAt - one.line > 8 || !/^(@|class\s)/.test(written)) return false;
+  return undecorated(found, side.language, bindings);
 }
 
 /** Whether every mention of `type` on this 1-based line only names the class and does not hand the class itself on. */
@@ -5588,6 +5639,16 @@ function typeTailOf(source: string, language: Language, name: string): TypeTail 
   typeTails_.set(tree, known);
   if (!known.has(name)) known.set(name, readTypeTail(tree, source, language, name) ?? null);
   return known.get(name) ?? undefined;
+}
+
+/**
+ * What a class at the tail runs and does not write (`TypeTail.notWhole`), for
+ * `@builds` read by name (batch 8): `"whole"` when nothing, `undefined` when
+ * the name is not read as one class here.
+ */
+export function typeTailUnwritten(source: string, language: Language, name: string): TypeTail["notWhole"] | "whole" | undefined {
+  const tail = typeTailOf(source, language, name);
+  return tail ? tail.notWhole ?? "whole" : undefined;
 }
 
 /** The one declaration of `name` in this file, when it is a class or a struct and nothing else is declared under that name. */
