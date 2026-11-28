@@ -2722,9 +2722,10 @@ export function compiledVerdict(
    * A `#[cfg]` region the build left out is in no list (batch 8). One that
    * names no head may still run a head that is a library trait's method
    * without its name: `x?` runs `from`, `a == b` runs `eq`, a value going out
-   * of scope runs `drop`. So such a head stays a doubt past one.
+   * of scope runs `drop`. So such a head stays a doubt past one that runs
+   * anything at all; one of names and literals runs nothing (`regionRuns`).
    */
-  if (compiled.unbuilt.length > 0
+  if (compiled.unbuilt.some((region) => region.runs)
     && traitImplsOf(to.source, new Set(to.names)).some((one) => !ownTrait(one.trait))) return { why: "called-implicitly" };
   return compiledRefutes(compiled.bodies, { names: to.names, source: to.source, ownTrait }, compiled.generics);
 }
@@ -2734,7 +2735,7 @@ export interface CompiledTail {
   bodies: CompiledBody[];
   generics: Set<string>;
   /** Source ranges a `#[cfg(..)]` inside the routine switched off: code rustc may never have read. */
-  unbuilt: Array<{ start: number; end: number }>;
+  unbuilt: Array<{ start: number; end: number; runs: boolean }>;
   /**
    * The list's call lines are the whole of what the routine calls (batch 7,
    * `compiledBodiesFor`): what rule 7 needs before a type named off them is
@@ -5405,9 +5406,10 @@ function closedByRustc(
    * Code a `#[cfg]` switched off is in no list, and it can run the type's own
    * code without naming the type: `w.run()`, `a == b`, a value dropped
    * (batch 8). The regions `compiledBodiesFor` lets through name no head, so
-   * for a type they say nothing either way: no answer.
+   * for a type they say nothing either way: no answer -- unless the region
+   * runs nothing at all (`regionRuns`: names, paths, literals).
    */
-  if (compiled.unbuilt.length > 0) return undefined;
+  if (compiled.unbuilt.some((region) => region.runs)) return undefined;
   const tailText = ownNodes(from).map((node) => node.text).join("\n");
   if (/\b(const|static)\s+[A-Z_][A-Z0-9_]*\s*:/.test(tailText)) return undefined;
   const bare = (through: string) => through.replace(/^&(?:mut )?/, "").replace(/^'\w+ /, "");

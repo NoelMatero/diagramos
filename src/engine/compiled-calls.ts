@@ -652,7 +652,7 @@ export type CompiledReading =
     bodies: CompiledBody[];
     generics: Set<string>;
     /** Source ranges a `#[cfg(..)]` inside the body switched off, which rustc may not have read. */
-    unbuilt: Array<{ start: number; end: number }>;
+    unbuilt: Array<{ start: number; end: number; runs: boolean }>;
   }
   | { why: "not-compiled" | "not-matched" | "switched-off" };
 
@@ -692,7 +692,7 @@ export function compiledBodiesOf(
 
   const bodies: CompiledBody[] = [];
   const generics = new Set<string>();
-  const unbuilt: Array<{ start: number; end: number }> = [];
+  const unbuilt: Array<{ start: number; end: number; runs: boolean }> = [];
   // `Self` too: `Self { .. }` builds the head without naming it, for `@builds`' use of this list.
   const couldCall = (region: Node): boolean => regionCouldCall(region, heads);
   for (const declaration of declarations) {
@@ -706,7 +706,7 @@ export function compiledBodiesOf(
      */
     if (declaration.gated && (heads === undefined || declarations.length > 1)) return { why: "switched-off" };
     if (declaration.regions.some(couldCall)) return { why: "switched-off" };
-    for (const region of declaration.regions) unbuilt.push({ start: region.startIndex, end: region.startIndex + region.text.length });
+    for (const region of declaration.regions) unbuilt.push({ start: region.startIndex, end: region.startIndex + region.text.length, runs: regionRuns(region) });
     const body = bodyOf(crate, file, source, declaration, routine);
     if (!body || body.params !== parameterCount(declaration.node)) return { why: "not-matched" };
     bodies.push(body);
@@ -756,13 +756,13 @@ export function compiledBodiesOfImpls(
   if (nested || names.size === 0) return { why: "not-matched" };
   const bodies: CompiledBody[] = [];
   const generics = new Set<string>();
-  const unbuilt: Array<{ start: number; end: number }> = [];
+  const unbuilt: Array<{ start: number; end: number; runs: boolean }> = [];
   const couldCall = (region: Node): boolean => regionCouldCall(region, heads);
   for (const name of names) {
     for (const declaration of declarationsNamed(tree.rootNode, name).filter((one) => inside(one.node))) {
       if (declaration.switchedOff || declaration.gated) return { why: "switched-off" };
       if (declaration.regions.some(couldCall)) return { why: "switched-off" };
-      for (const region of declaration.regions) unbuilt.push({ start: region.startIndex, end: region.startIndex + region.text.length });
+      for (const region of declaration.regions) unbuilt.push({ start: region.startIndex, end: region.startIndex + region.text.length, runs: regionRuns(region) });
       const body = bodyOf(crate, file, source, declaration, name);
       if (!body || body.params !== parameterCount(declaration.node)) return { why: "not-matched" };
       bodies.push(body);
@@ -878,6 +878,29 @@ function regionCouldCall(region: Node, heads: readonly string[] | undefined): bo
   return heads === undefined || holdsMacro(region)
     || /\bSelf\b/.test(region.text)
     || heads.some((name) => new RegExp(`(?<![\\w$])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`).test(region.text));
+}
+
+/**
+ * What may run nothing however it is read: a name, a path, a literal, a type,
+ * a field written as `name: value`. Code a `#[cfg]` switched off runs only
+ * what it writes, and none of these writes a call, an operator, a `?`, a
+ * value going out of scope or a macro.
+ */
+const RUNS_NOTHING = /^(identifier|scoped_identifier|field_identifier|type_identifier|primitive_type|generic_function|generic_type|scoped_type_identifier|type_arguments|reference_type|lifetime|field_initializer|shorthand_field_initializer|string_literal|raw_string_literal|string_content|escape_sequence|char_literal|integer_literal|float_literal|boolean_literal|line_comment|block_comment|self|crate|super|mutable_specifier)$/;
+
+/**
+ * Whether a region the build left out may run something (batch 8): anything
+ * but names, paths and literals. anyhow's `construct_from_adhoc` builds its
+ * vtable with `#[cfg(..)] object_backtrace: no_backtrace,` -- a function named
+ * as a value, which runs nothing there -- and must still be read past.
+ */
+function regionRuns(region: Node): boolean {
+  if (!RUNS_NOTHING.test(region.type)) return true;
+  for (let index = 0; index < region.childCount; index += 1) {
+    const child = region.child(index);
+    if (child?.isNamed && regionRuns(child)) return true;
+  }
+  return false;
 }
 
 /** Whether `node` is the macro `cfg!(..)`. */

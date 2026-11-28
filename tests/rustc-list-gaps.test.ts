@@ -59,6 +59,9 @@ const FILES: Record<string, string> = {
     "impl Walks for Widget {\n    fn walk(&self) -> u32 {\n        crate::helpers::helper()\n    }\n}",
     "pub enum Pattern {\n    Fixed(u32),\n    Dynamic(u32),\n}",
     "pub fn dynamic_one() -> Pattern {\n    Pattern::Dynamic(1)\n}",
+    "pub struct Shown {\n    pub n: u32,\n}",
+    "impl std::fmt::Display for Shown {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.write_str(\"shown\")\n    }\n}",
+    "pub struct Slots {\n    pub first: fn() -> u32,\n    #[cfg(feature = \"nope\")]\n    pub second: fn() -> u32,\n}",
     "pub struct Counter {\n    pub n: u32,\n}",
     "impl Iterator for Counter {\n    type Item = u32;\n    fn next(&mut self) -> Option<u32> {\n        None\n    }\n}",
     "",
@@ -94,6 +97,10 @@ const FILES: Record<string, string> = {
     "pub fn makes_dynamic() -> Pattern {\n    ok!(=> Pattern::Dynamic(helper()))\n}",
     "pub fn maps_dynamic(xs: Vec<u32>) -> Vec<Pattern> {\n    ok!(=> xs.into_iter().map(Pattern::Dynamic).collect())\n}",
     "pub fn gets_pattern() -> Pattern {\n    ok!(=> crate::shapes::dynamic_one())\n}",
+    // anyhow's vtable shape: a left-out field that only names a function runs nothing.
+    "pub fn fills_slots() -> u32 {\n    let _slots = crate::shapes::Slots {\n        first: helper,\n        #[cfg(feature = \"nope\")]\n        second: helper,\n    };\n    ok!(=> helper())\n}",
+    // A left-out region that formats a value runs its `Display::fmt` without the name.
+    "pub fn shows_in_region(s: &crate::shapes::Shown) -> u32 {\n    #[cfg(feature = \"nope\")]\n    {\n        let _ = s.to_string();\n    }\n    ok!(=> helper())\n}",
     // A region the build left out runs Widget's own code without naming Widget.
     "pub fn region_runs(w: &Widget) -> u32 {\n    #[cfg(feature = \"nope\")]\n    {\n        w.run();\n    }\n    ok!(=> other(w.n))\n}",
     "",
@@ -115,6 +122,7 @@ const WRONG: Array<[string, string, string]> = [
   ["a routine with `cfg!(..)` in an `if`", `${G}with_cfg_macro`, `${H}unrelated`],
   ["an enum variant the routine never makes", `${G}makes_fixed`, `${S}Dynamic`],
   ["a struct a std `thread_local!` names", `${W}Worker`, `${H}unrelated`],
+  ["a library trait's method, past a left-out field that only names a function", `${G}fills_slots`, `${S}fmt`],
 ];
 
 /** Arrows that are right, or that nothing here may call wrong. */
@@ -132,6 +140,7 @@ const RIGHT: Array<[string, string, string]> = [
   ["an enum variant a call hands back", `${G}gets_pattern`, `${S}Dynamic`],
   ["a struct a std `thread_local!` names, calling it", `${W}Worker`, `${H}helper`],
   ["a type whose code a left-out `#[cfg]` region runs", `${G}region_runs`, `${S}Widget`],
+  ["a library trait's method a left-out region may run unnamed", `${G}shows_in_region`, `${S}fmt`],
 ];
 
 let repo: string;
