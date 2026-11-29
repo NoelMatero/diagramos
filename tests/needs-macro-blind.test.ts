@@ -117,6 +117,58 @@ describe("a Rust macro that cannot hide an import", () => {
   });
 });
 
+/**
+ * The same backwards arrow, read once with no compiler and once with one that
+ * places none of the imports the text could not (missed map 2026-11c, pattern 6).
+ */
+function backwardsBothWays(extra: string): string[] {
+  const workspace = treeWorkspace({
+    "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\n',
+    "src/lib.rs": "mod a;\nmod b;\n",
+    "src/a.rs": `use crate::b::B;\npub struct A(B);\n${extra}`,
+    "src/b.rs": "pub struct B;\n",
+  });
+  return [undefined, () => undefined].map((place) => {
+    const verdict = checkNeeds("src/b.rs", "src/a.rs", workspace, new Map(), undefined, place);
+    return verdict.verdict === "withheld" ? `withheld ${verdict.why}` : verdict.verdict;
+  });
+}
+
+describe("a standard-library macro that pastes data, not code", () => {
+  /*
+   * `thread_local!` declares statics out of what is written inside it, and
+   * `include_str!` / `include_bytes!` paste a file in as a string or bytes,
+   * never as code. Each was read as "may import anything", so rayon's
+   * `registry.rs` and bat's `completions.rs` could never have an import arrow
+   * called wrong (3 wrong arrows on holdout-b).
+   */
+  it("thread_local! at file level", () => {
+    // rayon's registry.rs
+    expect(backwardsBothWays(
+      "thread_local! {\n    static STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };\n}\n",
+    )).toEqual(["backwards", "backwards"]);
+  });
+
+  it("include_str! of a generated file in a const", () => {
+    // bat's completions.rs
+    expect(backwardsBothWays('pub const BASH: &str = include_str!(env!("GENERATED_BASH"));\n'))
+      .toEqual(["backwards", "backwards"]);
+  });
+
+  it("include_bytes! in a static", () => {
+    expect(backwardsBothWays('pub static LOGO: &[u8] = include_bytes!("logo.png");\n'))
+      .toEqual(["backwards", "backwards"]);
+  });
+
+  it("but a library's macro beside them still blinds", () => {
+    // The same file with `cfg_if!` as well: that one may expand to a `use`.
+    expect(backwardsBothWays(
+      "thread_local! {\n    static STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };\n}\n"
+      + "cfg_if::cfg_if! {\n    if #[cfg(unix)] { use crate::b::B as C; }\n}\n",
+    )).toEqual(["withheld dynamic", "withheld dynamic"]);
+  });
+});
+
 describe("a Rust macro that still could", () => {
   it("a macro from another crate at file level", () => {
     expect(backwardsVerdict("cfg_if::cfg_if! {\n    if #[cfg(unix)] { use crate::b::B as C; }\n}\n"))
@@ -204,5 +256,38 @@ describe("a TypeScript import() that names its module", () => {
 
   it("still blinds when a template interpolates", () => {
     expect(tsVerdict("export const load = (name: string) => import(`./${name}`);\n")).toBe("withheld dynamic");
+  });
+});
+
+describe("a JSON file", () => {
+  /*
+   * A JSON file is data and imports nothing. It was refused as a file no
+   * licence covers, so an arrow onto one could not be confirmed even where
+   * the tail imports it on its first line.
+   */
+  const files = {
+    "src/a.ts": "import pkg from \"./pkg.json\";\nimport { c } from \"./c\";\nexport const a = c + pkg.version;\n",
+    "src/c.ts": "export const c = 1;\n",
+    "src/pkg.json": "{ \"version\": \"1\" }\n",
+  };
+  const verdicts = (from: string, to: string) => [undefined, () => undefined].map((place) => {
+    const verdict = checkNeeds(from, to, fakeWorkspace(files), new Map(), undefined, place);
+    return verdict.verdict === "withheld" ? `withheld ${verdict.why}` : verdict.verdict;
+  });
+
+  it("is needed by the file that imports it", () => {
+    expect(verdicts("src/a.ts", "src/pkg.json")).toEqual(["confirmed", "confirmed"]);
+  });
+
+  it("is not called wrong for a file that does not import it", () => {
+    for (const verdict of verdicts("src/c.ts", "src/pkg.json")) {
+      expect(["backwards", "refuted", "indirect"]).not.toContain(verdict);
+    }
+  });
+
+  it("needing a file is not called wrong: a JSON file has no imports to be wrong about", () => {
+    for (const verdict of verdicts("src/pkg.json", "src/a.ts")) {
+      expect(["backwards", "refuted", "indirect"]).not.toContain(verdict);
+    }
   });
 });

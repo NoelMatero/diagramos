@@ -335,3 +335,66 @@ describe("a program that renders nothing", () => {
     expect(wrongKind(refereed(board))).toBeUndefined();
   });
 });
+
+describe("a program whose React types are only installed, never asked for", () => {
+  /*
+   * immer and mobx (missed map 2026-11c, 3a): no JSX written, nothing imports
+   * React, and still "App makes chain" stayed "not sure". TypeScript loads
+   * every package under `node_modules/@types` on its own -- here the
+   * scratch repository's React types, on the benchmark the checker's own
+   * copy -- and a JSX namespace it found that way counted as "this program
+   * can render components". A type package nobody imports renders nothing.
+   */
+  beforeEach(() => {
+    // No `types: []`: TypeScript picks up the installed React types by itself.
+    write("tsconfig.json", JSON.stringify({
+      compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "bundler", strict: true, jsx: "react" },
+    }));
+    write("src/app.ts", "import { chain, Store } from \"./chain\";\n"
+      + "export function App() {\n  return chain([1]).length + new Store().size;\n}\n");
+  });
+
+  const CHAIN = "export function chain(links: number[]): number[] {\n  return links.slice();\n}\n"
+    + "export class Store { size = 0; }\n";
+
+  it("calls a plain function wrong", async () => {
+    write("src/chain.ts", CHAIN);
+    const board = await boardOf("src/app.ts#App", "src/chain.ts#chain");
+    expect(wrongKind(refereed(board))?.detail).toContain("is not a type");
+  });
+
+  it("calls a function written inside another wrong", async () => {
+    // immer's `enableMapSet() { function proxySet_(..) {..} }`
+    write("src/chain.ts", `${CHAIN}export function enable() {\n`
+      + "  function proxySet_(target: Set<number>): Set<number> {\n    return new Set(target);\n  }\n"
+      + "  return proxySet_;\n}\n");
+    const board = await boardOf("src/app.ts#App", "src/chain.ts#proxySet_");
+    expect(wrongKind(refereed(board))?.detail).toContain("is not a type");
+  });
+
+  it("leaves it alone with no compiler to ask", async () => {
+    write("src/chain.ts", CHAIN);
+    const board = await boardOf("src/app.ts#App", "src/chain.ts#chain");
+    expect(wrongKind(checkDrift(board, createWorkspace(repo)))).toBeUndefined();
+  });
+
+  it("leaves it alone once a file imports React", async () => {
+    // drizzle and tRPC: React is imported somewhere, so a component may be rendered elsewhere.
+    write("src/chain.ts", CHAIN);
+    write("src/view.ts", "import type { FC } from \"react\";\nexport type View = FC<{ n: number }>;\n");
+    const board = await boardOf("src/app.ts#App", "src/chain.ts#chain");
+    expect(wrongKind(refereed(board))).toBeUndefined();
+  });
+
+  it("leaves it alone when a file asks for React's types by reference", async () => {
+    write("src/chain.ts", `/// <reference types="react" />\n${CHAIN}`);
+    const board = await boardOf("src/app.ts#App", "src/chain.ts#chain");
+    expect(wrongKind(refereed(board))).toBeUndefined();
+  });
+
+  it("leaves a component alone when the program writes JSX", async () => {
+    for (const [file, contents] of Object.entries(SHAPES[0]![1])) write(file, contents);
+    const board = await boardOf("src/App.tsx#App", "src/Widget.tsx#Widget");
+    expect(wrongKind(refereed(board))?.detail).toBeUndefined();
+  });
+});
