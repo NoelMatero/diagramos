@@ -740,13 +740,57 @@ function buildReferee(ts: typeof TS, root: string): TsReferee {
     const known = jsxFreePrograms.get(program);
     if (known !== undefined) return known;
     let free = true;
+    const asked = filesTheProgramAsksFor(program);
     for (const one of program.getSourceFiles()) {
-      if (/\b(?:namespace|module)\s+JSX\b/.test(one.text)) { free = false; break; }
+      if (/\b(?:namespace|module)\s+JSX\b/.test(one.text)) {
+        /*
+         * A JSX namespace in a file the program reads only because its package
+         * is installed -- TypeScript loads every `@types` package by itself --
+         * types no JSX the program writes, and renders nothing. Only one a
+         * file of the program asks for can.
+         */
+        if (asked && !asked.has(one.fileName)) continue;
+        free = false;
+        break;
+      }
       if (one.isDeclarationFile || program.isSourceFileFromExternalLibrary(one)) continue;
       if (one.languageVariant === ts.LanguageVariant.JSX && writesJsx(one)) { free = false; break; }
     }
     jsxFreePrograms.set(program, free);
     return free;
+  }
+
+  /**
+   * The files the program reads because something asks for them -- a root
+   * file, an import, a reference, a type directive -- from a file it reads
+   * for that reason too. A file read only because its package is installed
+   * (TypeScript's automatic `@types` inclusion) is left out, and so is what
+   * only it asks for. Undefined where the compiler keeps no reasons; then
+   * every file counts, as before.
+   */
+  function filesTheProgramAsksFor(program: TS.Program): Set<string> | undefined {
+    const reasons = (program as unknown as { getFileIncludeReasons?: () => { forEach(f: (v: Array<{ kind: number; file?: string }>, k: string) => void): void } })
+      .getFileIncludeReasons?.();
+    const kinds = (ts as unknown as { FileIncludeKind?: Record<string, number> }).FileIncludeKind;
+    if (!reasons || !kinds) return undefined;
+    const byPath = new Map<string, Array<{ kind: number; file?: string }>>();
+    reasons.forEach((list, key) => byPath.set(key, list));
+    const nameOf = new Map<string, string>();
+    for (const one of program.getSourceFiles()) nameOf.set((one as unknown as { path: string }).path, one.fileName);
+    const asked = new Set<string>();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const [key, list] of byPath) {
+        if (asked.has(key)) continue;
+        const yes = list.some((one) => one.kind === kinds.RootFile || one.kind === kinds.LibFile || one.kind === kinds.LibReferenceDirective
+          || one.kind === kinds.SourceFromProjectReference || one.kind === kinds.OutputFromProjectReference
+          || ((one.kind === kinds.Import || one.kind === kinds.ReferenceFile || one.kind === kinds.TypeReferenceDirective)
+            && one.file !== undefined && asked.has(one.file)));
+        if (yes) { asked.add(key); grew = true; }
+      }
+    }
+    return new Set([...asked].map((key) => nameOf.get(key) ?? key));
   }
 
   /** Whether this file writes a JSX element or fragment anywhere. */
