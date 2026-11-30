@@ -99,7 +99,7 @@ import { pausesLine, readPowerLogSleeps, watchPauses, type Pause } from "./lib/r
 import { CompilerTally, judgeCompilerTrue, type TallyData } from "./lib/run-validity";
 import { projectTimes } from "./lib/bench-jobs";
 import { RUST_AT_ONCE, rustCrateKey, sharingSlots, withSlot } from "./lib/slots";
-import { librariesLine } from "./lib/bench-libraries";
+import { librariesLine, useLibraries } from "./lib/bench-libraries";
 import {
   addCounts, CompilerMemory, filesHash, memoryLine, memoryMode, noCounts, remembered, treeState, versionOf, type MemoryCounts,
 } from "./lib/compiler-memory";
@@ -307,7 +307,14 @@ function report(results: ProjectResult[], failed: string[]): boolean {
 }
 
 async function measureOne(project: string): Promise<ProjectResult> {
-  const root = path.join(CORPUS, project);
+  /*
+   * Read where the bench reads it: a checkout with its libraries installed
+   * when `bench:libraries` made one (TanStack, nestjs), and with a Python
+   * project's venv first on `PATH` for pyright. On a bare clone nestjs's core
+   * reads every `@nestjs/common` import as nothing, and the compiler cannot
+   * answer a question a user's checkout would.
+   */
+  const root = useLibraries(project);
   const dirs = TREES[language]![project] ?? [];
   let couldNotRun: string | undefined;
   /*

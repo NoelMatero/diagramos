@@ -7,9 +7,11 @@
  *
  * Each Python project gets a venv holding its dependencies at the versions in
  * `bench/libraries/<project>.txt` (never the project itself: pyright reads the
- * project from its clone). TanStack gets a checkout of its pin with
- * `pnpm install --frozen-lockfile` run in it, at the pnpm its `package.json`
- * names. Everything goes into the folder `bench-libraries.ts` names, beside
+ * project from its clone). TanStack and nestjs each get a checkout of their pin
+ * with their packages installed in it: TanStack's with `pnpm install
+ * --frozen-lockfile` at the pnpm its `package.json` names, the whole
+ * workspace; nestjs's with `npm install` (see `installCommand`).
+ * Everything goes into the folder `bench-libraries.ts` names, beside
  * `.corpus` and never in it.
  *
  * With `--set=holdout` it does the same for `bench-holdout/`, and first
@@ -24,7 +26,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { CORPUS, HOLDOUT_PROJECTS, LIBRARIES, NODE_PROJECTS, PYTHON_PROJECTS, installed, type Installed }
+import { CORPUS, HOLDOUT_PROJECTS, LIBRARIES, NODE_PROJECTS, PYTHON_PROJECTS, installCommand, installed, type Installed }
   from "./lib/bench-libraries";
 import { BENCH_DIR } from "./lib/bench-set";
 
@@ -32,12 +34,6 @@ const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..")
 const PINS = path.join(REPO, BENCH_DIR, "libraries");
 /** One interpreter for all five: django needs 3.12 or newer, and pyright reads the standard library of this one. */
 const PYTHON = "3.14";
-/**
- * The workspace packages the TanStack boards point into, and what they depend
- * on: every ref is in `query-core` or `react-query`. The whole workspace is
- * every framework's examples too, for nothing the bench reads.
- */
-const NODE_FILTER: Record<string, string> = { "TanStack-query": "@tanstack/react-query..." };
 
 const force = process.argv.includes("--force");
 const run = (command: string, args: string[], cwd?: string) =>
@@ -53,11 +49,16 @@ function pinOf(project: string): string {
   return (JSON.parse(readFileSync(path.join(dir, key), "utf8")) as { pin: string }).pin;
 }
 
-/** One hash over every pin file and every TypeScript project's commit: what `installed.json` is compared by. */
+/** One hash over every pin file and every TypeScript project's commit and install command: what `installed.json` is compared by. */
 function pinsHash(): string {
   const hash = createHash("sha1");
   for (const project of PYTHON_PROJECTS) hash.update(readFileSync(path.join(PINS, `${project}.txt`)));
-  for (const project of NODE_PROJECTS) hash.update(`${project}@${pinOf(project)}`);
+  for (const project of NODE_PROJECTS) {
+    const pin = pinOf(project);
+    const manifest = JSON.parse(execFileSync("git", ["show", `${pin}:package.json`],
+      { cwd: path.join(CORPUS, project), encoding: "utf8" })) as { packageManager?: string };
+    hash.update(`${project}@${pin} ${JSON.stringify(installCommand(project, manifest.packageManager))}`);
+  }
   hash.update(PYTHON);
   return hash.digest("hex").slice(0, 10);
 }
@@ -98,26 +99,27 @@ for (const project of PYTHON_PROJECTS) {
 for (const project of NODE_PROJECTS) {
   const pin = pinOf(project);
   const own = path.join(LIBRARIES, "corpus", project);
-  // A checkout installed at this pin already is kept: a whole workspace can be an hour over a slow network.
+  const marker = path.join(own, ".bench-install");
+  const manager = (at: string) => existsSync(path.join(at, "package.json"))
+    ? (JSON.parse(readFileSync(path.join(at, "package.json"), "utf8")) as { packageManager?: string }).packageManager
+    : undefined;
+  /*
+   * A checkout installed at this pin, by this command, is kept: a whole
+   * workspace can be an hour over a slow network. One installed by another
+   * command -- TanStack's used to be filtered to react-query -- is redone.
+   */
   if (!force && existsSync(path.join(own, "node_modules"))
-    && execFileSync("git", ["rev-parse", "HEAD"], { cwd: own, encoding: "utf8" }).startsWith(pin)) continue;
+    && execFileSync("git", ["rev-parse", "HEAD"], { cwd: own, encoding: "utf8" }).startsWith(pin)
+    && existsSync(marker) && readFileSync(marker, "utf8") === JSON.stringify(installCommand(project, manager(own)))) continue;
   console.log(`\n${project}: checkout of ${pin} at ${own}`);
   rmSync(own, { recursive: true, force: true });
   mkdirSync(path.dirname(own), { recursive: true });
   run("git", ["clone", "--quiet", "--no-checkout", path.join(CORPUS, project), own]);
   run("git", ["checkout", "--quiet", pin], own);
-  const listed = HOLDOUT_PROJECTS.find((one) => one.project === project)?.install;
-  if (listed) {
-    run(listed[0]!, listed.slice(1), own);
-    if (!existsSync(path.join(own, "node_modules"))) throw new Error(`${project}: ${listed.join(" ")} left no node_modules`);
-    continue;
-  }
-  const manager = (JSON.parse(readFileSync(path.join(own, "package.json"), "utf8")) as { packageManager?: string })
-    .packageManager;
-  if (!manager?.startsWith("pnpm@")) throw new Error(`${project} names no pnpm version in package.json`);
-  run("npx", ["--yes", manager, "install", "--frozen-lockfile", "--ignore-scripts",
-    ...(NODE_FILTER[project] ? ["--filter", NODE_FILTER[project]!] : [])], own);
-  if (!existsSync(path.join(own, "node_modules"))) throw new Error(`${project}: pnpm left no node_modules`);
+  const command = installCommand(project, manager(own));
+  run(command[0]!, command.slice(1), own);
+  if (!existsSync(path.join(own, "node_modules"))) throw new Error(`${project}: ${command.join(" ")} left no node_modules`);
+  writeFileSync(marker, JSON.stringify(command));
 }
 
 const python = execFileSync(path.join(LIBRARIES, "python", PYTHON_PROJECTS[0]!, "bin/python"), ["--version"],

@@ -13,6 +13,7 @@
  *                                      holding the project itself
  *   <libraries>/corpus/<project>/      a checkout of a TypeScript project at
  *                                      its pin, with its packages installed
+ *                                      by the command in its `.bench-install`
  *   <libraries>/installed.json         what was installed, from which pins
  *
  * Nothing is written into `.corpus`, which every session's bench reads.
@@ -42,7 +43,36 @@ export const PYTHON_PROJECTS = HOLDOUT
   : ["django-django", "encode-httpx", "pallets-flask", "pydantic-pydantic", "python-poetry-poetry"];
 export const NODE_PROJECTS = HOLDOUT
   ? HOLDOUT_PROJECTS.filter((one) => one.install).map((one) => one.project)
-  : ["TanStack-query"];
+  : ["TanStack-query", "nestjs-nest"];
+
+/*
+ * How a main-set TypeScript project is installed, when it is not the default:
+ * `pnpm install --frozen-lockfile` at the pnpm its `package.json` names.
+ *
+ * nestjs is an npm workspace whose lockfile at the pin is behind its
+ * `package.json` (renovate bumped a dozen versions without it), so `npm ci`
+ * refuses, and its own devDependencies disagree about `graphql`'s peer range.
+ * `npm install --legacy-peer-deps` installs what the lockfile says wherever it
+ * still fits. What matters for the bench is the workspace links:
+ * `node_modules/@nestjs/common` -> `packages/common`, without which core's
+ * program reads every import of `@nestjs/common` as nothing.
+ */
+const MAIN_INSTALL: Record<string, string[]> = {
+  "nestjs-nest": ["npm", "install", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"],
+};
+
+/**
+ * The command that installs `project`'s packages in a checkout of its pin.
+ * The whole workspace, never a filter: `measure:compiler-true` and
+ * `measure:handed-on` read every package of the tree, not only the ones the
+ * boards point into.
+ */
+export function installCommand(project: string, packageManager: string | undefined): string[] {
+  const listed = HOLDOUT_PROJECTS.find((one) => one.project === project)?.install ?? MAIN_INSTALL[project];
+  if (listed) return listed;
+  if (!packageManager?.startsWith("pnpm@")) throw new Error(`${project} names no pnpm version in package.json`);
+  return ["npx", "--yes", packageManager, "install", "--frozen-lockfile", "--ignore-scripts"];
+}
 
 export interface Installed { pins: string; python: string; projects: string[] }
 
@@ -79,7 +109,7 @@ export function useLibraries(project: string): string {
 export function librariesLine(): string {
   const found = installed();
   if (!found) {
-    return `libraries: not installed (${LIBRARIES}); Python and TanStack arrows read as on a bare clone`
+    return `libraries: not installed (${LIBRARIES}); Python, TanStack and nestjs arrows read as on a bare clone`
       + " -- npm run bench:libraries";
   }
   return `libraries: installed from pins ${found.pins} (${found.projects.length} projects, ${LIBRARIES})`;
