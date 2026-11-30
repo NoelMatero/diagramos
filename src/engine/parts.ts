@@ -1202,8 +1202,29 @@ export function lackingEnd(claim: ArrowClaim, from: PartEnd, to: PartEnd): Lacki
     if (!part || !side.language || side.symbols.length === 0) continue;
     if (!PART_LICENCE[side.language][part]) continue;
     const ask = SETTLED_BY_A_COMPILER.has(part) ? side.ask : undefined;
+    /*
+     * `@holds` and `@conforms` are said of a type at the start, and `@accesses`
+     * reads the members of a type at the end. A value, a local function or a
+     * module there is the wrong kind of end even where the text cannot say
+     * whether it has fields or a base list: whether it is a type decides.
+     */
+    const typeEnd = PART_LICENCE[side.language].type
+      && ((end === "from" && (claim === "holds" || claim === "conforms")) || (end === "to" && claim === "accesses"));
+    let byType = false;
     const lacks = side.symbols.every((name) => {
       const parts = partsOf(side.source, name, side.language!, ask);
+      /*
+       * Only where the field or base reading could not say, so a red it
+       * already gave keeps its sentence ("has no fields"). And not a value at
+       * the start of `@conforms`: a value typed as an interface conforms to it
+       * (#373's "TS object typed as interface"), so there only a function --
+       * a signature the text is sure of -- is the wrong kind.
+       */
+      if (typeEnd && parts && parts[part] === "unsure" && parts.type === "lacks"
+        && (claim !== "conforms" || parts.signature === "has")) {
+        byType = true;
+        return true;
+      }
       if (parts?.[part] !== "lacks") return false;
       /*
        * A component is not a type and is exactly what `@builds` means to point
@@ -1225,7 +1246,7 @@ export function lackingEnd(claim: ArrowClaim, from: PartEnd, to: PartEnd): Lacki
     });
     if (!lacks) continue;
     const name = side.symbols[0]!;
-    return { end, part, name, noun: nounOf(side.source, name, side.language) };
+    return { end, part: byType ? "type" : part, name, noun: nounOf(side.source, name, side.language) };
   }
   return undefined;
 }

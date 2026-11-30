@@ -187,6 +187,8 @@ function declares(
   ledger?: Ledger,
   place?: PlaceImport,
 ): Declared {
+  // A JSON file is data: it imports nothing, so there is nothing in it to read past.
+  if (/\.json$/i.test(file)) return { on: new Map(), loaded: new Map(), unplaced: 0 };
   if (!licenceFor(file)) return { on: new Map(), loaded: new Map(), unplaced: 0, refused: "unlicensed" };
 
   const absolute = workspace.resolve(file);

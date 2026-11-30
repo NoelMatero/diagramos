@@ -65,6 +65,12 @@ const EXPANDS_TO_NO_ITEM = new Set([
   "debug_assert_ne", "panic", "unreachable", "todo", "unimplemented", "format", "format_args",
   "print", "println", "eprint", "eprintln", "write", "writeln", "vec", "matches", "concat",
   "stringify", "cfg", "env", "option_env", "line", "column", "file", "module_path", "dbg",
+  /*
+   * `thread_local!` declares statics out of what is written inside it;
+   * `include_str!` and `include_bytes!` paste a file in as a string or bytes,
+   * never as code (rayon's registry.rs, bat's completions.rs).
+   */
+  "thread_local", "include_str", "include_bytes",
 ]);
 
 /** Token types a path can begin with, when it is being read out of a macro. */
