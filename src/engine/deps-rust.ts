@@ -93,10 +93,19 @@ function lineOf(source: string, node: Node): number {
   return source.slice(0, node.startIndex).split("\n").length;
 }
 
-/** The string inside `include!("...")`, if there is exactly one. */
+const BRACKETS = new Set(["(", ")", "[", "]", "{", "}"]);
+
+/**
+ * The file `include!("...")` names, when its whole argument is one string.
+ * `include!(concat!(env!("OUT_DIR"), "/gen.rs"))` names a file the build
+ * writes, not `"OUT_DIR"`: that is undefined.
+ */
 function macroString(invocation: Node): string | undefined {
+  const tree = children(invocation).find((node) => node.type === "token_tree");
+  const inside = tree ? children(tree).filter((node) => !BRACKETS.has(node.type)) : [];
+  if (inside.length !== 1 || !/string_literal$/.test(inside[0]!.type)) return undefined;
   let found: string | undefined;
-  each(invocation, (node) => {
+  each(inside[0]!, (node) => {
     if (node.type === "string_content" && found === undefined) found = node.text;
   });
   return found;
@@ -434,16 +443,21 @@ export function readRustDependencies(
             continue;
           }
           if (name?.text === "include") {
+            /*
+             * Code pasted in from a file the reader cannot read -- a build
+             * script's output named through `concat!(env!("OUT_DIR"), ..)`, or
+             * a file not in the tree -- may hold any `use` at all, and they are
+             * this file's own. Its imports are unknown, wherever it sits.
+             */
             const relative = macroString(child);
-            if (relative) {
-              const target = `${fileDirectory}/${relative}`.replace(/^\//, "");
-              const absolute = workspace.resolve(target);
-              const found = absolute !== undefined && workspace.stat(absolute) === "file";
-              record(child, `include!("${relative}")`, found ? target : undefined);
-              if (found) paste(child, target, absolute);
-              pathAttribute = undefined;
-              continue;
-            }
+            const target = relative && `${fileDirectory}/${relative}`.replace(/^\//, "");
+            const absolute = target ? workspace.resolve(target) : undefined;
+            const found = absolute !== undefined && workspace.stat(absolute) === "file";
+            if (relative) record(child, `include!("${relative}")`, found ? target : undefined);
+            if (found) paste(child, target!, absolute);
+            else dynamic.add("macro-expansion");
+            pathAttribute = undefined;
+            continue;
           }
           /*
            * Everything inside a macro is a token tree, so a `use` in there is
